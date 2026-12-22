@@ -1,13 +1,13 @@
 {
   "product": "SAM-Max",
   "channel": "stable",
-  "latest_version": "1.4.6",
+  "latest_version": "1.4.7",
   "files": {
     "SAM-Max.py": {
       "url": "https://raw.githubusercontent.com/Stork-Solutions/Aquatics-Monitor/main/gui/latest/SAM-Max.py",
-      "sha256": "E5F1AD3ECC9C268B317DF364BBCC5A08D664B5DE041E078825CB5747A8B76792"
+      "sha256": "42050237DE85820250248BE66B056A79BCCDFB31FE1343EAC6A711920C2A3DC9"
     }
   },
   "min_supported_version": "1.4.0",
-  "notes": "GUI update pack"
+  "notes": "GUI update pack - adds CO2 Sensor F (SCD40)"
 }

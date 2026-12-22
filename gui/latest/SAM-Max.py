@@ -3,6 +3,7 @@
 # Auto Updating - [Enabled]
 # Data Logging - [Enabled] {Licence Required}
 # User Changable Image Frame B Only - [Enabled]
+# CO2 Sensor F (SCD40: CO2 / Temperature / Humidity) - [Enabled] (v1.4.7)
 import tkinter as tk
 from tkinter import messagebox
 import tkinter.ttk as ttk
@@ -43,7 +44,7 @@ WATER_DROP_ICON_BLACK_PNG_B64 = (
 )
 
 APP_NAME = "Stork Solutions Ltd Aquatics Monitor Application"
-__version__ = "1.4.6"
+__version__ = "1.4.7"
 
 GUI_MANIFEST_URL = "https://raw.githubusercontent.com/Stork-Solutions/Aquatics-Monitor/main/gui/latest/gui_update.json"# ===== Data Logging Licensing Helpers (v1.4.3) =====
 
@@ -129,11 +130,34 @@ def safe_parse_float(x):
         if not s or s in ("--", "ERR"):
             return None
         # remove units common in SAM UI strings
-        for u in ("mmWG", "mBar", "°C", "ppm", "µS/cm", "PSU"):
+        if s.upper().startswith("OK:"):
+            s = s[3:]
+        if s.upper().startswith("ERR"):
+            return None
+        for u in ("mmWG", "mBar", "°C", "°F", "ppm", "µS/cm", "PSU", "%RH", "%"):
             s = s.replace(u, "")
         s = s.replace("Temperature:", "").replace("TDS:", "").replace("Conductivity:", "").replace("Salinity:", "")
+        s = s.replace("CO2:", "").replace("Humidity:", "")
         s = s.replace(",", "").strip()
         return float(s)
+    except Exception:
+        return None
+
+def _norm_reply(x):
+    """v1.4.7: normalise a sensor reply. Newer firmware (e.g. CO2 Sensor F FW 1.0.1)
+    answers 'OK:<data>' / 'ERR:<code>'; older firmware answers the bare value.
+    Returns the bare data string, or None for ERR replies."""
+    try:
+        if x is None:
+            return None
+        s = str(x).strip()
+        if s.upper().startswith("OK:"):
+            return s[3:].strip()
+        if s.upper() == "OK":
+            return ""
+        if s.upper().startswith("ERR"):
+            return None
+        return s
     except Exception:
         return None
 
@@ -157,7 +181,11 @@ class TransportTCP:
                 if buf.endswith(b"\n"): break
             except socket.timeout:
                 break
-        return buf.decode().strip()
+        return buf.decode(errors="ignore").strip()
+    @property
+    def is_open(self):
+        # v1.4.7: cleanup_on_exit() checks port.is_open; TCP previously raised AttributeError
+        return self.sock is not None
     def close(self):
         try:
             if self.sock: self.sock.close()
@@ -197,7 +225,7 @@ class SensorGUI:
         self.data_logging_settings = {
             "enabled": False,
             "interval": "1Min",   # 30Sec | 1Min | 30Min | 1Hour
-            "sensors": {"A": True, "B": True, "C": True, "D": True, "E": True},
+            "sensors": {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True},
             "retention_days": 30
         }
 
@@ -289,6 +317,7 @@ class SensorGUI:
             "RO Tank": True,
             "pH Sensor": True,
             "TDS Sensor": True,
+            "CO2 Sensor": True,
             "RO Pump A": True,
             "RO Pump B": True,
             "RPi Image": True,
@@ -302,7 +331,7 @@ class SensorGUI:
 
         # If sensors aren't defined yet at this point, seed common IDs used by this build
         if not sensor_ids:
-            sensor_ids = ["A", "B", "C", "D", "E"]
+            sensor_ids = ["A", "B", "C", "D", "E", "F"]
 
         self.sensor_firmware = {sid: "UNKNOWN" for sid in sensor_ids}
 
@@ -406,6 +435,10 @@ class SensorGUI:
         self.display_units["E"].setdefault("sal_min", 0)
         self.display_units["E"].setdefault("sal_max", 0)
 
+        # v1.4.7: Sensor F (R2 CO2 sensor - SCD40: CO2 ppm / Temperature / Humidity)
+        self.display_units.setdefault("F", {})
+        self._init_sensor_f_defaults()
+
         self.visual_settings = {
              "dark_mode": False,
              "colors": {
@@ -414,7 +447,9 @@ class SensorGUI:
                  "ph": "#800080",
                  "tds": "#A52A2A",
                  "cond": "#00FF00",
-                 "sal": "#FFA500"
+                 "sal": "#FFA500",
+                 "co2": "#808080",
+                 "rh": "#00FFFF"
              },
              "image_frame_b_file": "image2.png",
         }
@@ -426,6 +461,7 @@ class SensorGUI:
             "C": {"port": None, "is_running": False},
             "D": {"port": None, "is_running": False},
             "E": {"port": None, "is_running": False},
+            "F": {"port": None, "is_running": False},
         }
         self.sensor_firmware = {sid: None for sid in self.sensors}
         self.root.after(3000, lambda: threading.Thread(target=self.sensor_watchdog, daemon=True).start())
@@ -447,6 +483,7 @@ class SensorGUI:
             "C": {"type": "serial", "host": "", "port": 8888},
             "D": {"type": "serial", "host": "", "port": 8888},
             "E": {"type": "serial", "host": "", "port": 8888},
+            "F": {"type": "serial", "host": "", "port": 8888},
         }
 
         # Per-sensor tare offsets (mmWG) for display only
@@ -497,7 +534,8 @@ class SensorGUI:
         self.current_status_text = {
             "ro_tank": "",
             "ph_sensor": "",
-            "tds_sensor": ""
+            "tds_sensor": "",
+            "co2_sensor": ""
         }
         self.flash_jobs = {}
         self.flashing_labels = {}
@@ -514,7 +552,7 @@ class SensorGUI:
         self._sound_key  = None
         
         # Alarm bookkeeping (edge-triggered)
-        self.alarm_state = {"A": "normal", "B": "normal", "C": "normal", "D": "normal", "E": "normal"}  # normal|approaching|critical
+        self.alarm_state = {"A": "normal", "B": "normal", "C": "normal", "D": "normal", "E": "normal", "F": "normal"}  # normal|approaching|critical
         self.alarm_flash_jobs = {}           
         self.alarm_last_play = {}             
         self.alarm_sound_proc = {}            
@@ -533,6 +571,8 @@ class SensorGUI:
             "TDS Sensor": {"row": 2, "col": 0, "colspan": 1},
             "RPi Image":  {"row": 2, "col": 1, "colspan": 1},
             "www.stork.solutions": {"row": 2, "col": 2, "colspan": 1},
+
+            "CO2 Sensor": {"row": 3, "col": 0, "colspan": 1},
         }
         self.use_frame_positions = False
  
@@ -546,6 +586,7 @@ class SensorGUI:
         self.pump_frame_a      = self.create_pump_frame("RO Pump A", p["RO Pump A"]["row"], p["RO Pump A"]["col"])
         self.pump_frame_b      = self.create_pump_frame("RO Pump B", p["RO Pump B"]["row"], p["RO Pump B"]["col"])
         self.tds_level_frame   = self.create_tds_level_frame("TDS Sensor", p["TDS Sensor"]["row"], p["TDS Sensor"]["col"])
+        self.co2_level_frame   = self.create_co2_level_frame("CO2 Sensor", p["CO2 Sensor"]["row"], p["CO2 Sensor"]["col"])
         self.image_frame_b     = self.create_image_frame_b("", p["RPi Image"]["row"], p["RPi Image"]["col"], colspan=p["RPi Image"].get("colspan", 1))
         self.image_frame_c     = self.create_image_frame_c("www.stork.solutions", p["www.stork.solutions"]["row"], p["www.stork.solutions"]["col"], colspan=p["www.stork.solutions"].get("colspan", 1))
 
@@ -578,11 +619,29 @@ class SensorGUI:
         self.apply_theme(self.root)
         self.apply_reading_colors()
         self.connect_to_sensors()
-        self.sensor_failures = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0}
-        self.sensor_active = {"A": True, "B": True, "C": True, "D": True, "E": True}
+        self.sensor_failures = {"A": 0, "B": 0, "C": 0, "D": 0, "E": 0, "F": 0}
+        self.sensor_active = {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True}
         
         self.water_change_schedule = {"enabled": False}
         self.root.after(60000, self.schedule_water_change_tick)
+
+    def _init_sensor_f_defaults(self):
+        """v1.4.7: ensure all Sensor F (CO2 Sensor) display/alarm keys exist."""
+        du = self.display_units.setdefault("F", {})
+        du.setdefault("co2_alarm_enabled", False)
+        du.setdefault("co2_min", 0)
+        du.setdefault("co2_max", 0)
+        du.setdefault("rh_alarm_enabled", False)
+        du.setdefault("rh_min", 0)
+        du.setdefault("rh_max", 0)
+        du.setdefault("use_fahrenheit", False)
+        du.setdefault("temp_alarm_enabled", False)
+        du.setdefault("temp_min", 0)
+        du.setdefault("temp_max", 0)
+        sf = du.setdefault("show_fields", {})
+        sf.setdefault("co2_ppm", True)
+        sf.setdefault("humidity", True)
+        return du
 
     def show_confirm(self, title, message, yes_text="Yes", no_text="Cancel"):
         import tkinter as tk
@@ -1028,6 +1087,7 @@ class SensorGUI:
             "RO Tank": getattr(self, "ro_tank_frame", {}).get("frame"),
             "pH Sensor": getattr(self, "ph_level_frame", {}).get("frame"),
             "TDS Sensor": getattr(self, "tds_level_frame", {}).get("frame"),
+            "CO2 Sensor": getattr(self, "co2_level_frame", {}).get("frame"),
             "RO Pump A": getattr(self, "pump_frame_a", {}).get("frame"),
             "RO Pump B": getattr(self, "pump_frame_b", {}).get("frame"),
             "RPi Image": getattr(self, "image_frame_b", {}).get("frame"),
@@ -1074,6 +1134,7 @@ class SensorGUI:
             self.ro_tank_frame["frame"],
             self.ph_level_frame["frame"],
             self.tds_level_frame["frame"],
+            self.co2_level_frame["frame"],
             self.pump_frame_a["frame"],
             self.pump_frame_b["frame"],
             self.image_frame_b["frame"],
@@ -1095,6 +1156,7 @@ class SensorGUI:
             ("RO Pump B", self.pump_frame_b["frame"]),
             ("RPi Image", self.image_frame_b["frame"]),
             ("www.stork.solutions", self.image_frame_c["frame"]),
+            ("CO2 Sensor", self.co2_level_frame["frame"]),
         ]:
             if self.frame_visibility.get(name, True):
                 visible_frames.append(frame)
@@ -1144,6 +1206,7 @@ class SensorGUI:
             "RO Tank": self.ro_tank_frame["frame"],
             "pH Sensor": self.ph_level_frame["frame"],
             "TDS Sensor": self.tds_level_frame["frame"],
+            "CO2 Sensor": self.co2_level_frame["frame"],
             "RO Pump A": self.pump_frame_a["frame"],
             "RO Pump B": self.pump_frame_b["frame"],
             "RPi Image": self.image_frame_b["frame"],
@@ -1239,6 +1302,13 @@ class SensorGUI:
             try:
                 if self.alarm_state.get("E_alarm", "normal") == "normal":
                     self.tds_level_frame["connection_status"].config(text="Connected", fg="green")
+            except Exception:
+                pass
+        elif pump_name == "CO2 Sensor":
+            # v1.4.7: Only restore "Connected" if no CO2/RH/temp alarm currently active
+            try:
+                if self.alarm_state.get("F_alarm", "normal") == "normal":
+                    self.co2_level_frame["connection_status"].config(text="Connected", fg="green")
             except Exception:
                 pass
 
@@ -1891,6 +1961,38 @@ class SensorGUI:
             "sal_level_label": sal_level_label,
         }
 
+    def create_co2_level_frame(self, title, row, column, colspan=1):
+        """v1.4.7: Sensor F (R2 CO2 sensor - SCD40) tile: CO2 ppm, Temperature, Humidity."""
+        frame = tk.LabelFrame(self.root, text=title, font=("Arial", 16, "bold"), padx=int(getattr(self, "profile", {}).get("outer_pad", 10)), pady=10)
+        frame.grid(row=row, column=column, padx=int(getattr(self, "profile", {}).get("outer_pad", 10)), pady=int(getattr(self, "profile", {}).get("pady", 10)), sticky="nsew", columnspan=colspan)
+
+        # Connection Status
+        connection_status_label = tk.Label(frame, text="Status:", font=("Arial", 14, "bold"))
+        connection_status_label.pack(anchor="n", pady=(5, 0))
+        connection_status = tk.Label(frame, text="Disconnected!", font=("Arial", 14, "bold"), fg="red")
+        connection_status.pack(anchor="n")
+
+        # Readings
+        co2_level_label = tk.Label(frame, text="CO2: -- ppm", font=("Arial", 14, "bold"), fg="gray")
+        co2_level_label.pack(pady=6)
+
+        temperature_label = tk.Label(frame, text="Temperature: --", font=("Arial", 14, "bold"), fg="red")
+        temperature_label.pack(pady=6)
+
+        rh_level_label = tk.Label(frame, text="Humidity: -- %RH", font=("Arial", 14, "bold"), fg="cyan")
+        rh_level_label.pack(pady=6)
+
+        # Settings Cog (top-right)
+        self.attach_settings_cog(frame, command=self.open_co2_settings_popup)
+
+        return {
+            "frame": frame,
+            "connection_status": connection_status,
+            "co2_level_label": co2_level_label,
+            "temperature_label": temperature_label,
+            "rh_level_label": rh_level_label,
+        }
+
     def get_available_images(self):
         """Return sorted list of image filenames found in ./images."""
         try:
@@ -2001,6 +2103,8 @@ class SensorGUI:
         tds_ppm=None,
         cond_uScm=None,
         sal_psu=None,
+        co2_ppm=None,
+        rh_pct=None,
     ):
         # Single canonical cache schema for ALL sensors
         self.cached_readings[sensor_id] = {
@@ -2013,6 +2117,8 @@ class SensorGUI:
             "tds_ppm": tds_ppm,
             "cond_uScm": cond_uScm,
             "sal_psu": sal_psu,
+            "co2_ppm": co2_ppm,   # v1.4.7 Sensor F
+            "rh_pct": rh_pct,     # v1.4.7 Sensor F
         }
 
     def _mark_sensor_disconnected_for_logging(self, sensor_id: str):
@@ -2129,9 +2235,32 @@ class SensorGUI:
             if new_file:
                 with open(self._log_current_path, "w", newline="") as f:
                     w = csv.writer(f)
-                    w.writerow(["timestamp_local","sensor_id","connected","water_mmwg","temp_c","ph","tds_ppm","conductivity_uScm","salinity_psu"])
+                    w.writerow(self.LOG_CSV_HEADER)
+            else:
+                # v1.4.7: upgrade a pre-1.4.7 daily file (old 9-column header) in place so
+                # the CO2/Humidity columns line up for the rest of the day.
+                self._upgrade_log_file_header(self._log_current_path)
             # cleanup at rollover too (Option C part 2)
             self._cleanup_old_logs(self.data_logging_settings.get("retention_days", 30))
+
+    # v1.4.7: CSV schema (Sensor F adds co2_ppm + humidity_pct at the end)
+    LOG_CSV_HEADER = ["timestamp_local","sensor_id","connected","water_mmwg","temp_c","ph","tds_ppm","conductivity_uScm","salinity_psu","co2_ppm","humidity_pct"]
+
+    def _upgrade_log_file_header(self, path):
+        try:
+            with open(path, "r", newline="") as f:
+                rows = list(csv.reader(f))
+            if not rows or "co2_ppm" in rows[0]:
+                return
+            n = len(self.LOG_CSV_HEADER)
+            out = [self.LOG_CSV_HEADER] + [r + [""] * max(0, n - len(r)) for r in rows[1:]]
+            tmp = path + ".tmp"
+            with open(tmp, "w", newline="") as f:
+                csv.writer(f).writerows(out)
+            os.replace(tmp, path)
+            print(f"[LOG] Upgraded log header: {os.path.basename(path)}")
+        except Exception as e:
+            print(f"[LOG] Header upgrade failed: {e}")
 
     def start_logging(self):
         # Cancel any existing schedule and start fresh
@@ -2171,6 +2300,7 @@ class SensorGUI:
             "C": "RO Tank",
             "D": "pH Sensor",
             "E": "TDS Sensor",
+            "F": "CO2 Sensor",
         }
         frame_key = frame_key_by_sensor.get(sid)
         if frame_key and hasattr(self, "frame_visibility"):
@@ -2194,7 +2324,7 @@ class SensorGUI:
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             rows = []
 
-            for sid in ("A", "B", "C", "D", "E"):
+            for sid in ("A", "B", "C", "D", "E", "F"):
                 # Must be enabled + frame visible
                 if not self._should_log_sensor(sid):
                     continue
@@ -2221,6 +2351,16 @@ class SensorGUI:
                 tds   = rd.get("tds_ppm")
                 cu    = rd.get("cond_uScm")
                 sal   = rd.get("sal_psu")
+                co2   = rd.get("co2_ppm")
+                rh    = rd.get("rh_pct")
+
+                # Sensor F (v1.4.7): only log CO2/Humidity if enabled in settings
+                if sid == "F":
+                    show_cfg_f = self.display_units.get("F", {}).get("show_fields", {})
+                    if not bool(show_cfg_f.get("co2_ppm", True)):
+                        co2 = None
+                    if not bool(show_cfg_f.get("humidity", True)):
+                        rh = None
 
                 # Sensor E: only log optional fields if enabled in settings
                 if sid == "E":
@@ -2244,7 +2384,9 @@ class SensorGUI:
                     "" if ph    is None else ph,
                     "" if tds   is None else tds,
                     "" if cu    is None else cu,
-                    "" if sal   is None else sal
+                    "" if sal   is None else sal,
+                    "" if co2   is None else co2,
+                    "" if rh    is None else rh
                 ])
 
             if rows:
@@ -2358,7 +2500,7 @@ class SensorGUI:
             current = dict(self.data_logging_settings or {})
             current.setdefault("enabled", False)
             current.setdefault("interval", "1Min")
-            current.setdefault("sensors", {"A":True,"B":True,"C":True,"D":True,"E":True})
+            current.setdefault("sensors", {"A":True,"B":True,"C":True,"D":True,"E":True,"F":True})
             current.setdefault("retention_days", 30)
 
             enabled_var = tk.BooleanVar(value=bool(current.get("enabled", False)))
@@ -2384,10 +2526,11 @@ class SensorGUI:
             tk.Label(container, text="Sensors to Log:", font=("Arial", 12, "bold")).pack(pady=(20,10))
             sens_frame = tk.Frame(container); sens_frame.pack(pady=5)
             sens_vars = {}
-            for sid in ("A","B","C","D","E"):
+            for sid in ("A","B","C","D","E","F"):
                 v = tk.BooleanVar(value=bool(current.get("sensors", {}).get(sid, True)))
                 sens_vars[sid] = v
-                tk.Checkbutton(sens_frame, text=f"Sensor {sid}", variable=v, font=("Arial", 12)).pack(anchor="w", pady=2)
+                _lbl = f"Sensor {sid} (CO2)" if sid == "F" else f"Sensor {sid}"
+                tk.Checkbutton(sens_frame, text=_lbl, variable=v, font=("Arial", 12)).pack(anchor="w", pady=2)
 
             tk.Label(container, text="Retention: 30 days (auto cleanup)", fg="grey").pack(pady=(10,20))
 
@@ -2437,7 +2580,8 @@ class SensorGUI:
 
     def _list_log_files(self):
         try:
-            files = [f for f in os.listdir(self.logs_dir) if f.startswith("SAM_LOG_") and f.endswith(".csv")]
+            # v1.4.7: also list on-sensor logs downloaded from Sensor F (RX200)
+            files = [f for f in os.listdir(self.logs_dir) if (f.startswith("SAM_LOG_") or f.startswith("SENSOR_F_LOG_")) and f.endswith(".csv")]
             files.sort(reverse=True)
             return files
         except Exception:
@@ -2511,6 +2655,25 @@ class SensorGUI:
                 if username:
                     s.login(username, password)
                 s.send_message(msg)
+
+    # v1.4.7 fix: Manage Logs called these two helpers but they did not exist in 1.4.6,
+    # so "Download to Drive" and "Email Log File" always failed.
+    def _copy_log_to_mount(self, fname: str, dest: str) -> str:
+        src = os.path.join(self.logs_dir, os.path.basename(fname))
+        if not os.path.isfile(src):
+            raise ValueError("Log file does not exist.")
+        if not dest or not os.path.isdir(dest):
+            raise ValueError("Destination drive not found.")
+        out = os.path.join(dest, os.path.basename(fname))
+        shutil.copy2(src, out)
+        try:
+            os.sync()
+        except Exception:
+            pass
+        return out
+
+    def _email_log_file(self, file_path: str, to_addr: str):
+        return self._send_log_email(file_path, to_addr)
 
     def open_email_settings_popup(self):
         popup = tk.Toplevel(self.root)
@@ -3178,9 +3341,16 @@ class SensorGUI:
                     duE.setdefault("sal_min", 0)
                     duE.setdefault("sal_max", 0)
 
+                    # CO2 Sensor (F) - v1.4.7
+                    self._init_sensor_f_defaults()
+
                     self.visual_settings.update(data.get("visual_settings", {}))
                     # Ensure image settings keys exist
                     self.visual_settings.setdefault("image_frame_b_file", "image2.png")
+                    # v1.4.7: older settings.json "colors" dicts lack the CO2/Humidity colours
+                    _cols = self.visual_settings.setdefault("colors", {})
+                    _cols.setdefault("co2", "#808080")
+                    _cols.setdefault("rh", "#00FFFF")
                     getattr(self, "sensor_firmware", {}).update(data.get("sensor_firmware", {}))
                     self.endpoints = data.get("endpoints", self.endpoints)
                     self.tare_offsets.update(data.get("tare_offsets", {"A":0.0, "B":0.0, "C":0.0}))
@@ -3195,7 +3365,8 @@ class SensorGUI:
                     # Ensure missing keys exist
                     self.data_logging_settings.setdefault("enabled", False)
                     self.data_logging_settings.setdefault("interval", "1Min")
-                    self.data_logging_settings.setdefault("sensors", {"A":True,"B":True,"C":True,"D":True,"E":True})
+                    self.data_logging_settings.setdefault("sensors", {"A":True,"B":True,"C":True,"D":True,"E":True,"F":True})
+                    self.data_logging_settings["sensors"].setdefault("F", True)  # v1.4.7
                     self.data_logging_settings.setdefault("retention_days", 30)
                     # If enabled and licensed, start logging after UI init
 
@@ -3211,7 +3382,13 @@ class SensorGUI:
                         "C": {"type": "serial", "host": "", "port": 8888},
                         "D": {"type": "serial", "host": "", "port": 8888},
                         "E": {"type": "serial", "host": "", "port": 8888},
+                        "F": {"type": "serial", "host": "", "port": 8888},
                     })
+                    # v1.4.7: older settings.json files have no Sensor F endpoint / visibility / position
+                    for _sid in ("A", "B", "C", "D", "E", "F"):
+                        self.endpoints.setdefault(_sid, {"type": "serial", "host": "", "port": 8888})
+                    self.frame_visibility.setdefault("CO2 Sensor", True)
+                    self.frame_positions.setdefault("CO2 Sensor", {"row": 3, "col": 0, "colspan": 1})
 
                     # Restore Pump Auto Mode (Enable Auto Mode checkbox)
                     try:
@@ -4189,6 +4366,371 @@ class SensorGUI:
         if self.visual_settings.get("dark_mode"):
             self.apply_theme(popup)
         
+    # ----------------------------
+    # v1.4.7: Sensor F (CO2 Sensor) helpers + settings popup
+    # ----------------------------
+    F_TIME_SYNC_SECS = 6 * 60 * 60     # re-push the Pi clock to Sensor F every 6 hours
+    F_POLL_EXTRA_SECS = 2.0            # SCD40 updates every 5 s
+    F_LOG_PAGE_ROWS = 50               # FW 1.0.1 maximum rows per RX200 page
+
+    def _sensor_time_cmd(self):
+        """RX808 command carrying the Pi's local wall-clock time."""
+        return "RX808:" + datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+    def sync_sensor_time(self, sensor_id="F", show_result=True):
+        """Push the Pi's local time to the sensor (RX808). Returns True on 'OK'."""
+        def _work():
+            ok = False
+            msg = ""
+            try:
+                if not self.sensors.get(sensor_id, {}).get("is_running"):
+                    raise ValueError(f"Sensor {sensor_id} is not connected.")
+                cmd = self._sensor_time_cmd()
+                resp = self._query_sensor(sensor_id, cmd, timeout=3.0)
+                ok = str(resp).strip().upper().startswith("OK")
+                msg = f"Sensor {sensor_id} clock set to {cmd.split(':', 1)[1]}" if ok else f"Sensor {sensor_id} replied: {resp or 'no reply'}"
+            except Exception as e:
+                msg = str(e)
+            print(f"[TIME SYNC] {msg}")
+            if show_result:
+                if ok:
+                    self.root.after(0, lambda: self.show_success_popup("Sensor Time Synced"))
+                else:
+                    self.root.after(0, lambda: self.show_error("Time Sync Failed", msg))
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _sensor_epoch_to_local_str(self, epoch):
+        """Sensor F stores local wall-clock time as seconds since 1970 (RTC holds local time)."""
+        try:
+            e = int(epoch)
+            if e <= 0:
+                return ""
+            if e < 946684800:          # defensive: MicroPython 2000-based epoch
+                e += 946684800
+            return (datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=e)).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return ""
+
+    def _sensor_cmd_long(self, sensor_id, cmd, timeout=6.0):
+        """Like _query_sensor but allows a longer overall read for large replies (RX200 pages)."""
+        t = self.sensors.get(sensor_id, {}).get("port")
+        if not t:
+            return ""
+        old_t = getattr(t, "timeout", None)
+        old_s = None
+        try:
+            if hasattr(t, "sock"):
+                t.timeout = timeout
+            else:
+                try:
+                    old_s = t.ser.timeout
+                    t.ser.timeout = timeout
+                except Exception:
+                    old_s = None
+            return self._query_sensor(sensor_id, cmd, timeout=timeout)
+        finally:
+            try:
+                if hasattr(t, "sock") and old_t is not None:
+                    t.timeout = old_t
+                elif old_s is not None:
+                    t.ser.timeout = old_s
+            except Exception:
+                pass
+
+    def download_sensor_log(self, sensor_id="F", on_done=None, on_progress=None):
+        """
+        Download the on-sensor data log (RX200) into logs/SENSOR_F_LOG_<date_time>.csv.
+        Runs in a background thread; on_done(path_or_None, message) is called on the Tk thread.
+        """
+        def _done(path, msg):
+            if callable(on_done):
+                self.root.after(0, lambda: on_done(path, msg))
+
+        def _prog(txt):
+            if callable(on_progress):
+                self.root.after(0, lambda: on_progress(txt))
+
+        def _work():
+            try:
+                if not self.sensors.get(sensor_id, {}).get("is_running"):
+                    raise ValueError(f"Sensor {sensor_id} is not connected.")
+                summary = self._sensor_cmd_long(sensor_id, "RX200", timeout=4.0)
+                data = _norm_reply(summary)
+                if data is None or "ROWS=" not in str(data):
+                    raise IOError(f"Unexpected reply to RX200: {summary or 'no reply'}")
+                info = {}
+                for part in str(data).split(";"):
+                    k, _, v = part.partition("=")
+                    info[k.strip().upper()] = v.strip()
+                total = int(info.get("ROWS", "0") or 0)
+                if total <= 0:
+                    _done(None, f"Sensor {sensor_id} log is empty.")
+                    return
+
+                self._ensure_logs_dir()
+                stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+                path = os.path.join(self.logs_dir, f"SENSOR_{sensor_id}_LOG_{stamp}.csv")
+                flag_names = {"2": "synced", "1": "estimated", "0": "invalid"}
+                got = 0
+                start = 0
+                tmp = path + ".part"
+                with open(tmp, "w", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["index", "epoch", "datetime_local", "time_flag", "co2_ppm", "temp_c", "rh_pct", "status"])
+                    while start < total:
+                        _prog(f"Downloading {min(start + self.F_LOG_PAGE_ROWS, total)}/{total} rows…")
+                        resp = ""
+                        for _attempt in range(3):
+                            resp = self._sensor_cmd_long(sensor_id, f"RX200:{start}:{self.F_LOG_PAGE_ROWS}", timeout=6.0)
+                            if str(resp).upper().startswith("OK"):
+                                break
+                            time.sleep(0.3)
+                        page = _norm_reply(resp)
+                        if page is None or not str(resp).upper().startswith("OK"):
+                            raise IOError(f"Page {start} failed: {resp or 'no reply'}")
+                        rows = [r for r in str(page).split("|") if r.strip()]
+                        if not rows:
+                            break
+                        for r in rows:
+                            p = r.split(",")
+                            if len(p) < 7:
+                                continue
+                            w.writerow([p[0], p[1], self._sensor_epoch_to_local_str(p[1]),
+                                        flag_names.get(p[2].strip(), p[2]), p[3], p[4], p[5], p[6]])
+                            got += 1
+                        start += self.F_LOG_PAGE_ROWS
+                os.replace(tmp, path)
+                _done(path, f"Downloaded {got} rows from Sensor {sensor_id}.\n\nSaved as {os.path.basename(path)}\n(available in Data Logging > Manage Log Files)")
+            except Exception as e:
+                try:
+                    if 'tmp' in locals() and os.path.exists(tmp):
+                        os.remove(tmp)
+                except Exception:
+                    pass
+                _done(None, f"Log download failed: {e}")
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def open_co2_settings_popup(self):
+        popup = tk.Toplevel(self.root)
+        popup.title("Settings for Sensor F")
+        popup.attributes("-fullscreen", True)
+        popup.transient(self.root)
+        popup.grab_set()
+        popup.focus_set()
+        popup.lift()
+        popup.attributes('-topmost', True)
+        popup.bind("<Double-Button-1>", lambda event: popup.attributes("-fullscreen", not popup.attributes("-fullscreen")))
+
+        # Scrollable layout
+        outer_frame = tk.Frame(popup); outer_frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(outer_frame, highlightthickness=0); canvas.pack(side="left", fill="both", expand=True)
+        scrollbar = tk.Scrollbar(outer_frame, orient="vertical", command=canvas.yview); scrollbar.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        scrollable_frame = tk.Frame(canvas)
+        window = canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+
+        def on_frame_configure(event):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfig(window, width=event.width)
+        scrollable_frame.bind("<Configure>", on_frame_configure)
+        canvas.bind("<Configure>", on_frame_configure)
+
+        canvas.bind_all("<MouseWheel>", lambda e: canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"))
+        canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
+        canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+        def drag_start(event): canvas.scan_mark(event.x, event.y)
+        def drag_motion(event): canvas.scan_dragto(event.x, event.y, gain=1)
+        scrollable_frame.bind("<ButtonPress-1>", drag_start)
+        scrollable_frame.bind("<B1-Motion>", drag_motion)
+        canvas.bind("<ButtonPress-1>", drag_start)
+        canvas.bind("<B1-Motion>", drag_motion)
+
+        container = tk.Frame(scrollable_frame)
+        container.pack(pady=40, padx=40, anchor="center")
+
+        sensor_id = "F"
+        tk.Label(container, text="Settings for Sensor F (CO2 Sensor)", font=("Arial", 16, "bold")).pack(pady=10)
+
+        fw = getattr(self, "sensor_firmware", {}).get(sensor_id, "UNKNOWN")
+        tk.Label(container, text=f"Sensor Firmware: {fw}", font=("Arial", 12, "bold"), fg="red").pack(pady=(0, 12))
+
+        # Sensor Connection (Serial vs Wi-Fi TCP)
+        conn_frame = tk.LabelFrame(container, text="Sensor Connection")
+        conn_frame.pack(fill="x", pady=(10, 6))
+
+        ep = getattr(self, "endpoints", {}).get(sensor_id, {"type": "serial", "host": "", "port": 8888})
+        conn_type_var = tk.StringVar(value=ep.get("type", "serial"))
+        ip_var = tk.StringVar(value=ep.get("host", ""))  # fixed 8888
+
+        def toggle_ip_state(*_):
+            state = tk.NORMAL if conn_type_var.get() == "tcp" else tk.DISABLED
+            ip_entry.config(state=state)
+
+        tk.Radiobutton(conn_frame, text="Serial USB", value="serial", variable=conn_type_var,
+                       command=toggle_ip_state).grid(row=0, column=0, padx=6, pady=4, sticky="w")
+        tk.Radiobutton(conn_frame, text="Wi-Fi TCP", value="tcp", variable=conn_type_var,
+                       command=toggle_ip_state).grid(row=0, column=1, padx=6, pady=4, sticky="w")
+        tk.Label(conn_frame, text="IP Address:").grid(row=1, column=0, sticky="e", padx=6)
+        ip_entry = tk.Entry(conn_frame, textvariable=ip_var, width=18)
+        ip_entry.grid(row=1, column=1, sticky="w", padx=6)
+        toggle_ip_state()
+
+        settings = self._init_sensor_f_defaults()
+
+        # Readings to show on the main tile
+        disp_grp = tk.LabelFrame(container, text="Readings to show on the main tile")
+        disp_grp.pack(fill="x", padx=12, pady=10)
+        show_cfg = settings.get("show_fields", {})
+        co2_show_var = tk.BooleanVar(value=show_cfg.get("co2_ppm", True))
+        rh_show_var  = tk.BooleanVar(value=show_cfg.get("humidity", True))
+        tk.Checkbutton(disp_grp, text="CO2 (ppm)", variable=co2_show_var).pack(anchor="w", padx=10, pady=3)
+        tk.Checkbutton(disp_grp, text="Humidity (%RH)", variable=rh_show_var).pack(anchor="w", padx=10, pady=3)
+
+        use_fahrenheit_var = tk.BooleanVar(value=settings.get("use_fahrenheit", False))
+        tk.Checkbutton(container, text="Show Temperature in °F", variable=use_fahrenheit_var).pack(pady=5)
+
+        def _alarm_block(title, en_key, lo_key, hi_key):
+            en_var = tk.BooleanVar(value=settings.get(en_key, False))
+            lo_var = tk.StringVar(value=str(settings.get(lo_key, 0)))
+            hi_var = tk.StringVar(value=str(settings.get(hi_key, 0)))
+            tk.Checkbutton(container, text=title, variable=en_var, font=("Arial", 12)).pack(pady=(10, 2))
+            row = tk.Frame(container); row.pack(pady=(2, 8))
+            tk.Label(row, text="Min:").grid(row=0, column=0, padx=(0, 6))
+            lo_e = tk.Entry(row, textvariable=lo_var, width=8); lo_e.grid(row=0, column=1, padx=(0, 14))
+            tk.Label(row, text="Max:").grid(row=0, column=2, padx=(0, 6))
+            hi_e = tk.Entry(row, textvariable=hi_var, width=8); hi_e.grid(row=0, column=3)
+            def _tog(*_):
+                st = "normal" if en_var.get() else "disabled"
+                try:
+                    lo_e.config(state=st); hi_e.config(state=st)
+                except Exception:
+                    pass
+            en_var.trace_add("write", _tog)
+            _tog()
+            return en_var, lo_var, hi_var
+
+        temp_alarm_var, temp_min_var, temp_max_var = _alarm_block("Enable Temperature Alarm", "temp_alarm_enabled", "temp_min", "temp_max")
+        co2_alarm_var, co2_min_var, co2_max_var    = _alarm_block("Enable CO2 Alarm (ppm)", "co2_alarm_enabled", "co2_min", "co2_max")
+        rh_alarm_var, rh_min_var, rh_max_var       = _alarm_block("Enable Humidity Alarm (%RH)", "rh_alarm_enabled", "rh_min", "rh_max")
+
+        def _range(en_var, lo_var, hi_var, name):
+            if en_var.get():
+                lo = float(lo_var.get()); hi = float(hi_var.get())
+                if lo >= hi:
+                    raise ValueError(f"{name} alarm Min must be less than Max.")
+                return lo, hi
+            try:
+                return float(lo_var.get()), float(hi_var.get())
+            except Exception:
+                return 0, 0
+
+        def save_co2_settings():
+            try:
+                ct = conn_type_var.get()
+                host = ip_var.get().strip()
+                if ct == "tcp" and not host:
+                    raise ValueError("Please enter an IP address for Wi-Fi TCP.")
+
+                t_lo, t_hi = _range(temp_alarm_var, temp_min_var, temp_max_var, "Temperature")
+                c_lo, c_hi = _range(co2_alarm_var, co2_min_var, co2_max_var, "CO2")
+                h_lo, h_hi = _range(rh_alarm_var, rh_min_var, rh_max_var, "Humidity")
+
+                self.endpoints[sensor_id] = {"type": ct, "host": host, "port": 8888}
+                settings["use_fahrenheit"] = bool(use_fahrenheit_var.get())
+                settings["temp_alarm_enabled"] = bool(temp_alarm_var.get())
+                settings["temp_min"], settings["temp_max"] = t_lo, t_hi
+                settings["co2_alarm_enabled"] = bool(co2_alarm_var.get())
+                settings["co2_min"], settings["co2_max"] = c_lo, c_hi
+                settings["rh_alarm_enabled"] = bool(rh_alarm_var.get())
+                settings["rh_min"], settings["rh_max"] = h_lo, h_hi
+                settings["show_fields"] = {"co2_ppm": bool(co2_show_var.get()), "humidity": bool(rh_show_var.get())}
+
+                # If every alarm is off, normalise the status label immediately
+                if not (settings["temp_alarm_enabled"] or settings["co2_alarm_enabled"] or settings["rh_alarm_enabled"]):
+                    try:
+                        self._set_alarm_state("F_alarm", "normal", self.co2_level_frame["connection_status"])
+                        self.stop_flashing("CO2 Sensor")
+                    except Exception:
+                        pass
+
+                self.save_threshold_settings()
+                self.safe_gui_update(self.layout_co2_tile)
+                self.show_success_popup(f"Sensor {sensor_id} Updated")
+                popup.destroy()
+            except ValueError as e:
+                self.show_error("Invalid Input", str(e))
+            except Exception as e:
+                self.show_error("Error", f"Failed to save settings: {e}")
+
+        _sc_row = tk.Frame(container); _sc_row.pack(pady=(15, 10))
+        tk.Button(_sc_row, text="Submit", command=save_co2_settings, width=15).pack(side="left", padx=5)
+        tk.Button(_sc_row, text="Cancel", command=popup.destroy, width=15).pack(side="left", padx=5)
+
+        running = bool(self.sensors.get(sensor_id, {}).get("is_running"))
+
+        # Sensor tools: time sync (RX808) + on-sensor log download (RX200)
+        tools = tk.LabelFrame(container, text="Sensor Tools")
+        tools.pack(fill="x", padx=12, pady=10)
+        tools_row = tk.Frame(tools); tools_row.pack(pady=6)
+        tk.Button(tools_row, text="Sync Sensor Time", width=18,
+                  state=tk.NORMAL if running else tk.DISABLED,
+                  command=lambda: self.sync_sensor_time(sensor_id, show_result=True)).pack(side="left", padx=5)
+        dl_status = tk.Label(tools, text="", font=("Arial", 11))
+        dl_btn = tk.Button(tools_row, text="Download Sensor Log", width=18,
+                           state=tk.NORMAL if running else tk.DISABLED)
+        dl_btn.pack(side="left", padx=5)
+        dl_status.pack(pady=(0, 6))
+
+        def _dl_progress(txt):
+            try:
+                if dl_status.winfo_exists():
+                    dl_status.config(text=txt)
+            except Exception:
+                pass
+
+        def _dl_done(path, msg):
+            try:
+                if dl_btn.winfo_exists():
+                    dl_btn.config(state=tk.NORMAL)
+                    dl_status.config(text="")
+            except Exception:
+                pass
+            if path:
+                self.show_info("Sensor Log Downloaded", msg)
+            else:
+                self.show_error("Sensor Log", msg)
+
+        def _start_dl():
+            dl_btn.config(state=tk.DISABLED)
+            dl_status.config(text="Reading log summary…")
+            self.download_sensor_log(sensor_id, on_done=_dl_done, on_progress=_dl_progress)
+        dl_btn.config(command=_start_dl)
+
+        tk.Button(
+            container,
+            text="Reset Sensor",
+            state=tk.NORMAL if running else tk.DISABLED,
+            command=lambda: (self.reset_sensor(sensor_id), popup.destroy())
+        ).pack(pady=10)
+        _nav_row1 = tk.Frame(container); _nav_row1.pack(pady=5)
+        tk.Button(_nav_row1, text="Data Logging", command=lambda: (popup.destroy(), self.open_data_logging_popup()), width=15).pack(side="left", padx=5)
+        tk.Button(_nav_row1, text="Graphics", command=lambda: (popup.destroy(), self.open_graphics_popup()), width=15).pack(side="left", padx=5)
+
+        reboot_row = tk.Frame(container); reboot_row.pack(pady=10)
+        tk.Button(reboot_row, text="Exit & Restart", fg="red", font=("Arial", 14, "bold"),
+                  command=self.restart_program).pack(side="left", padx=(0, 12))
+        tk.Button(reboot_row, text="Reboot System", fg="red", font=("Arial", 14, "bold"),
+                  command=self.reboot_system).pack(side="left")
+
+        _lockout_row = tk.Frame(container); _lockout_row.pack(pady=(10, 0))
+        tk.Button(_lockout_row, text="Lockout", font=("Arial", 14, "bold"), command=self.lockout).pack(side="left", padx=(0, 8))
+        tk.Button(_lockout_row, text="Reset PIN", font=("Arial", 14, "bold"), command=self.open_reset_pin_popup).pack(side="left")
+
+        if self.visual_settings.get("dark_mode"):
+            self.apply_theme(popup)
+
     def open_graphics_popup(self):
         popup = tk.Toplevel(self.root)
         popup.title("Graphics Settings")
@@ -4247,6 +4789,8 @@ class SensorGUI:
             "tds": tk.StringVar(value=self.visual_settings.get("colors", {}).get("tds", "#A52A2A")),
             "cond": tk.StringVar(value=self.visual_settings.get("colors", {}).get("cond", "#00FF00")),
             "sal": tk.StringVar(value=self.visual_settings.get("colors", {}).get("sal", "#FFA500")),
+            "co2": tk.StringVar(value=self.visual_settings.get("colors", {}).get("co2", "#808080")),
+            "rh": tk.StringVar(value=self.visual_settings.get("colors", {}).get("rh", "#00FFFF")),
         }
 
         palette_colors = [
@@ -4255,7 +4799,7 @@ class SensorGUI:
             "#A52A2A", "#808080", "#000000", "#FFFFFF"
         ]
 
-        button_refs = {"water": {}, "temp": {}, "ph": {}, "tds": {}, "cond": {}, "sal": {}}
+        button_refs = {"water": {}, "temp": {}, "ph": {}, "tds": {}, "cond": {}, "sal": {}, "co2": {}, "rh": {}}
 
         def update_highlight(color_key):
             selected = self.color_vars[color_key].get()
@@ -4308,6 +4852,8 @@ class SensorGUI:
         create_color_picker_section("TDS Reading Color", "tds")
         create_color_picker_section("Conductivity Reading Color", "cond")
         create_color_picker_section("Salinity Reading Color", "sal")
+        create_color_picker_section("CO2 Reading Color", "co2")
+        create_color_picker_section("Humidity Reading Color", "rh")
         
         # Image selection (Frame B only)
         available_images = self.get_available_images()
@@ -4336,7 +4882,8 @@ class SensorGUI:
         frame_names = [
             "Aquarium A", "RO Pump A", "pH Sensor",
             "Aquarium B", "RO Pump B", "RO Tank",
-            "TDS Sensor", "RPi Image", "www.stork.solutions"
+            "TDS Sensor", "RPi Image", "www.stork.solutions",
+            "CO2 Sensor"
         ]
 
         vis_vars = {}
@@ -4375,12 +4922,16 @@ class SensorGUI:
                 self.color_vars["tds"].set("#A52A2A"),
                 self.color_vars["cond"].set("#00FF00"),
                 self.color_vars["sal"].set("#FFA500"),
+                self.color_vars["co2"].set("#808080"),
+                self.color_vars["rh"].set("#00FFFF"),
                 update_highlight("water"),
                 update_highlight("temp"),
                 update_highlight("ph"),
                 update_highlight("tds"),
                 update_highlight("cond"),
-                update_highlight("sal")
+                update_highlight("sal"),
+                update_highlight("co2"),
+                update_highlight("rh")
             )
         )
         restore_btn.grid(row=0, column=0, padx=(0, 20))
@@ -4395,6 +4946,8 @@ class SensorGUI:
                     "tds": self.color_vars["tds"].get(),
                     "cond": self.color_vars["cond"].get(),
                     "sal": self.color_vars["sal"].get(),
+                    "co2": self.color_vars["co2"].get(),
+                    "rh": self.color_vars["rh"].get(),
                 }
             })
             # Save image selection (Frame B) and refresh that frame immediately
@@ -4502,9 +5055,11 @@ class SensorGUI:
             water_color = colors.get("water", "#0000FF")
             temp_color = colors.get("temp", "#FF0000")
             ph_color = colors.get("ph", "#800080")
-            tds_color = colors.get("tds", "A52A2A")
+            tds_color = colors.get("tds", "#A52A2A")
             cond_color  = colors.get("cond",  "#00FF00")
             sal_color   = colors.get("sal",   "#FFA500")
+            co2_color   = colors.get("co2",   "#808080")
+            rh_color    = colors.get("rh",    "#00FFFF")
 
             # Sensor A & B
             self.aquarium_frame_1["water_gauge_label"].config(fg=water_color)
@@ -4528,12 +5083,23 @@ class SensorGUI:
             if "sal_level_label" in self.tds_level_frame:
                 self.tds_level_frame["sal_level_label"].config(fg=sal_color)
 
+            # CO2 Sensor F
+            co2f = getattr(self, "co2_level_frame", None)
+            if co2f:
+                if "co2_level_label" in co2f:
+                    co2f["co2_level_label"].config(fg=co2_color)
+                if "temperature_label" in co2f:
+                    co2f["temperature_label"].config(fg=temp_color)
+                if "rh_level_label" in co2f:
+                    co2f["rh_level_label"].config(fg=rh_color)
+
             for frame in [
                 self.aquarium_frame_1,
                 self.aquarium_frame_2,
                 self.ro_tank_frame,
                 self.ph_level_frame,
-                self.tds_level_frame
+                self.tds_level_frame,
+                getattr(self, "co2_level_frame", None) or {}
             ]:
                 try:
                     lbl = frame.get("connection_status")
@@ -4691,7 +5257,7 @@ class SensorGUI:
     def connect_to_sensors(self):
         print("Connecting to sensors (TCP first, then serial fallback)…")
         connected_any = False
-        need_serial = set(self.sensors.keys())  # A/B/C/D&E
+        need_serial = set(self.sensors.keys())  # A/B/C/D/E & F (v1.4.7)
 
         # TCP per endpoints
         eps = getattr(self, "endpoints", {})
@@ -4709,18 +5275,20 @@ class SensorGUI:
                 t = TransportTCP(host, port, timeout=2.0)
                 t.open()
                 t.write("RX800\n")
-                got = t.readline().strip()
-                print(f"[TCP] {sid} ID reply: {got}")
+                got_raw = (t.readline() or "").strip()
+                got = _norm_reply(got_raw)  # v1.4.7: accepts 'F' or 'OK:F'
+                print(f"[TCP] {sid} ID reply: {got_raw}")
                 if got != sid:
                     raise IOError(f"ID mismatch (expected {sid}, got {got!r})")
                 
-                # Probe sensors (A/B/C: RX203, D: RX205, E: RX207)
+                # Probe sensors (A/B/C: RX203, D: RX205, E: RX207, F: RX209)
                 probe_commands = {
                     "A": "RX203\n",
                     "B": "RX203\n",
                     "C": "RX203\n",
                     "D": "RX205\n",
                     "E": "RX207\n",
+                    "F": "RX209\n",
                 }         
                 
                 probe = probe_commands.get(sid)
@@ -4755,8 +5323,9 @@ class SensorGUI:
                 ts = TransportSerial(ser)
                 ts.open()
                 ts.write("RX800\n")
-                sid = ts.readline()
-                print(f"[SER] {p.device} -> {sid}")
+                sid_raw = ts.readline()
+                sid = _norm_reply(sid_raw)  # v1.4.7: accepts 'F' or 'OK:F'
+                print(f"[SER] {p.device} -> {sid_raw}")
                 if sid in need_serial:
                     probe_commands = {
                         "A": "RX203\n",
@@ -4764,6 +5333,7 @@ class SensorGUI:
                         "C": "RX203\n",
                         "D": "RX205\n",
                         "E": "RX207\n",
+                        "F": "RX209\n",
                     }
                     
                     probe = probe_commands.get(sid)
@@ -4827,6 +5397,11 @@ class SensorGUI:
                 frame["ph_level_label"].config(text="pH: --")
             if "tds_level_label" in frame and frame["tds_level_label"]:
                 frame["tds_level_label"].config(text="TDS: --")
+            # v1.4.7: Sensor F (CO2 Sensor)
+            if "co2_level_label" in frame and frame["co2_level_label"]:
+                frame["co2_level_label"].config(text="CO2: -- ppm")
+            if "rh_level_label" in frame and frame["rh_level_label"]:
+                frame["rh_level_label"].config(text="Humidity: -- %RH")
 
             # Stop any flashing/sounds tied to this sensor
             try:
@@ -4839,6 +5414,10 @@ class SensorGUI:
                 elif sensor_id == "E":
                     # TDS alarm visuals/sound
                     self.stop_alarm_flash("tds_sensor")
+                elif sensor_id == "F":
+                    # v1.4.7: CO2/Humidity/temp alarm visuals/sound
+                    self.stop_alarm_flash("F_alarm", restore=False, label=frame.get("connection_status"))
+                    self.alarm_state["F_alarm"] = "normal"
                 else:
                     # A/B don't use those keys, but ensure visuals are sane
                     pass
@@ -4923,10 +5502,15 @@ class SensorGUI:
         """
         try:
             resp = self._query_sensor(sensor_id, "RX245", timeout=2.0)
+            if not resp or str(resp).strip().upper().startswith("ERR"):
+                # v1.4.7: newer firmware (e.g. CO2 Sensor F) also answers RX811 -> 'OK:1.0.1'
+                resp = _norm_reply(self._query_sensor(sensor_id, "RX811", timeout=2.0))
             if not resp:
                 return
 
             r = str(resp).strip()
+            if r.upper().startswith("OK:"):
+                r = r[3:].strip()
 
             # Pico returns e.g. 'D2.0.0' → strip leading sensor ID
             if r.startswith(sensor_id) and len(r) > 1:
@@ -5058,6 +5642,10 @@ class SensorGUI:
             # Drain anything coalesced after the newline (second line in same packet)
             _drain(port)
             return val
+
+        # v1.4.7 Sensor F state (per connection/thread)
+        f_last_time_sync = 0.0
+        f_empty_polls = 0
 
         while self.sensors.get(sensor_id, {}).get("is_running", False):
             try:
@@ -5262,6 +5850,72 @@ class SensorGUI:
                     except Exception:
                         pass
 
+                elif sensor_id == "F":
+                    # v1.4.7: CO2 Sensor F (SCD40). FW 1.0.1 replies 'OK:<value>' or 'ERR:<code>'.
+                    # Hold the io lock so on-demand commands (time sync / log download) never interleave.
+                    with self.io_locks["F"]:
+                        # Push the Pi's local time to the sensor on connect and every 6 hours (RX808)
+                        if (time.monotonic() - f_last_time_sync) >= self.F_TIME_SYNC_SECS or f_last_time_sync == 0.0:
+                            try:
+                                r = _txrx(port, self._sensor_time_cmd(), settle=0.0, timeout_s=3.0)
+                                print(f"[F] Time sync reply: {r}")
+                                if str(r).strip().upper().startswith("OK"):
+                                    f_last_time_sync = time.monotonic()
+                                else:
+                                    f_last_time_sync = time.monotonic() - self.F_TIME_SYNC_SECS + 60  # retry in 60 s
+                            except Exception as _e:
+                                print(f"[F] Time sync failed: {_e}")
+                        temperature_raw = _txrx(port, "RX201", settle=0.05, timeout_s=3.0)
+                        co2_raw         = _txrx(port, "RX209", settle=0.00, timeout_s=3.0)
+                        rh_raw          = _txrx(port, "RX210", settle=0.00, timeout_s=3.0)
+
+                    # No replies at all for several polls => treat as disconnected (watchdog reconnects)
+                    if not temperature_raw and not co2_raw and not rh_raw:
+                        f_empty_polls += 1
+                        if f_empty_polls >= 3:
+                            raise IOError("Sensor F not responding")
+                    else:
+                        f_empty_polls = 0
+
+                    temp_c  = safe_parse_float(temperature_raw)
+                    co2_ppm = safe_parse_float(co2_raw)
+                    rh_pct  = safe_parse_float(rh_raw)
+
+                    self._update_cached_reading(
+                        sensor_id,
+                        connected=True,
+                        temp_c=temp_c,
+                        co2_ppm=(int(round(co2_ppm)) if co2_ppm is not None else None),
+                        rh_pct=rh_pct,
+                    )
+
+                    duF = self.display_units.get("F", {}) or {}
+                    use_f = bool(duF.get("use_fahrenheit", False))
+                    temp_disp = None
+                    if temp_c is not None:
+                        temp_disp = (temp_c * 9.0 / 5.0 + 32.0) if use_f else temp_c
+                        t_text = f"{temp_disp:.1f} {'°F' if use_f else '°C'}"
+                    else:
+                        t_text = "--"
+                    co2_text = f"{int(round(co2_ppm))} ppm" if co2_ppm is not None else "-- ppm"
+                    rh_text  = f"{rh_pct:.1f} %RH" if rh_pct is not None else "-- %RH"
+
+                    self.safe_gui_update(lambda t_text=t_text, co2_text=co2_text, rh_text=rh_text: (
+                        (self.co2_level_frame["connection_status"].config(text="Connected", fg="green") if self.alarm_state.get("F_alarm", "normal") == "normal" else None),
+                        self.co2_level_frame["temperature_label"].config(text=f"Temperature: {t_text}"),
+                        self.co2_level_frame["co2_level_label"].config(text=f"CO2: {co2_text}"),
+                        self.co2_level_frame["rh_level_label"].config(text=f"Humidity: {rh_text}"),
+                        self.layout_co2_tile()
+                    ))
+
+                    try:
+                        self.check_f_alarms("F", co2_ppm, rh_pct, temp_disp, self.co2_level_frame)
+                    except Exception:
+                        pass
+
+                    # SCD40 only produces a new measurement every 5 s - no need to hammer it
+                    time.sleep(self.F_POLL_EXTRA_SECS)
+
             except Exception as e:
                 print(f"[ERROR] read_sensor_data({sensor_id}): {e}")
 
@@ -5334,6 +5988,7 @@ class SensorGUI:
             "C": self.ro_tank_frame,
             "D": self.ph_level_frame,
             "E": self.tds_level_frame,
+            "F": self.co2_level_frame,
         }
         return mapping.get(sensor_id, {})
    
@@ -5346,18 +6001,19 @@ class SensorGUI:
                 try:
                     t = TransportTCP(host, port, timeout=2.0)
                     t.open(); t.write("RX800\n")
-                    if t.readline() == sensor_id:
+                    if _norm_reply(t.readline()) == sensor_id:  # v1.4.7: accepts 'F' or 'OK:F'
                         probe_commands = {
                             "A": "RX203\n",
                             "B": "RX203\n",
                             "C": "RX203\n",
                             "D": "RX205\n",
                             "E": "RX207\n",
+                            "F": "RX209\n",
                         }
                         
                         probe = probe_commands.get(sensor_id)
                         if not probe:
-                            raise ValueError(f"Unknown sensor id {sid!r} for probe")
+                            raise ValueError(f"Unknown sensor id {sensor_id!r} for probe")
                         
                         t.write(probe)
                         if t.readline():
@@ -5391,7 +6047,7 @@ class SensorGUI:
                 ser = serial.Serial(port.device, baudrate=9600, timeout=2)
                 ts = TransportSerial(ser)
                 ts.write("RX800\n")
-                response = ts.readline()
+                response = _norm_reply(ts.readline())  # v1.4.7: accepts 'F' or 'OK:F'
                 if response == sensor_id:
                     probe_commands = {
                         "A": "RX203\n",
@@ -5399,6 +6055,7 @@ class SensorGUI:
                         "C": "RX203\n",
                         "D": "RX205\n",
                         "E": "RX207\n",
+                        "F": "RX209\n",
                     }
                     
                     probe = probe_commands.get(sensor_id)
@@ -5466,6 +6123,8 @@ class SensorGUI:
                 sensor_id = "C"
             elif frame == self.tds_level_frame:
                 sensor_id = "E"
+            elif frame == getattr(self, "co2_level_frame", None):
+                sensor_id = "F"
 
             # RO Tank visibility control
             if frame == self.ro_tank_frame:
@@ -5827,6 +6486,68 @@ class SensorGUI:
         except Exception as e:
             print("[E ALARM] Exception:", e)
             self._set_alarm_state("E_alarm", "normal", label)
+
+    # ----------------------------
+    # v1.4.7: Sensor F (CO2 Sensor) alarms + tile layout
+    # ----------------------------
+    def check_f_alarms(self, sensor_id, co2_reading, rh_reading, temp_reading, frame):
+        """
+        Combined CO2 + humidity + temperature alarms for Sensor F (SCD40).
+        temp_reading must already be in the display unit (°C or °F) so it matches temp_min/temp_max.
+        CO2/Humidity alarms are only valid when those readings are shown (show_fields).
+        """
+        label = frame["connection_status"]
+        try:
+            settings = self.display_units.get(sensor_id, {}) or {}
+            show_cfg = settings.get("show_fields", {}) or {}
+
+            co2_state = "normal"
+            if settings.get("co2_alarm_enabled", False) and bool(show_cfg.get("co2_ppm", True)):
+                co2_state = self._alarm_severity(co2_reading, settings.get("co2_min"), settings.get("co2_max"), margin=100.0)
+
+            rh_state = "normal"
+            if settings.get("rh_alarm_enabled", False) and bool(show_cfg.get("humidity", True)):
+                rh_state = self._alarm_severity(rh_reading, settings.get("rh_min"), settings.get("rh_max"), margin=5.0)
+
+            temp_state = "normal"
+            if settings.get("temp_alarm_enabled", False):
+                is_f = bool(settings.get("use_fahrenheit", False))
+                temp_state = self._alarm_severity(temp_reading, settings.get("temp_min"), settings.get("temp_max"), margin=(1.0 if is_f else 0.5))
+
+            states = (co2_state, rh_state, temp_state)
+            worst = "critical" if "critical" in states else ("approaching" if "approaching" in states else "normal")
+            self._set_alarm_state("F_alarm", worst, label)
+
+        except Exception as e:
+            print("[F ALARM] Exception:", e)
+            self._set_alarm_state("F_alarm", "normal", label)
+
+    def layout_co2_tile(self):
+        """v1.4.7: show/hide the CO2 and Humidity labels on the Sensor F tile (show_fields)."""
+        f = getattr(self, "co2_level_frame", None)
+        if not f:
+            return
+        cfg = (self.display_units.get("F", {}) or {}).get("show_fields", {}) or {}
+        vis_state = (bool(cfg.get("co2_ppm", True)), bool(cfg.get("humidity", True)))
+        if getattr(self, "_co2_last_visibility", None) == vis_state:
+            return
+        self._co2_last_visibility = vis_state
+        show_co2, show_rh = vis_state
+
+        status   = f.get("connection_status")
+        co2_lbl  = f.get("co2_level_label")
+        temp_lbl = f.get("temperature_label")
+        rh_lbl   = f.get("rh_level_label")
+        for w in (status, co2_lbl, temp_lbl, rh_lbl):
+            try:
+                if w and w.winfo_manager():
+                    w.pack_forget()
+            except Exception:
+                pass
+        if status:   status.pack(anchor="n")
+        if show_co2 and co2_lbl: co2_lbl.pack(pady=6)
+        if temp_lbl: temp_lbl.pack(pady=6)
+        if show_rh and rh_lbl:   rh_lbl.pack(pady=6)
 
     def check_tds_alarm(self, sensor_id, tds_reading):
         """
