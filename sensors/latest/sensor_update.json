@@ -73,5 +73,17 @@
         "sha256": "A7F31F9A18517066481214487215666575BE1720FB2C9DA76F4BA608E092307F"
       }
     }
+  },
+
+  "CO2-F": {
+    "latest_version": "1.0.1",
+    "micropython": "1.29.0",
+    "board": "RPI_PICO_W",
+    "files": {
+      "main.py": {
+        "url": "https://raw.githubusercontent.com/Stork-Solutions/Aquatics-Monitor/main/sensors/latest/CO2-F/main.py",
+        "sha256": "190498720D04554FB875F3752895D9FDFC3EE20A11ABBBF49C8F7D994D84C5FB"
+      }
+    }
   }
 }
