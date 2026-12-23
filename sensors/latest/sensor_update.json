@@ -85,5 +85,27 @@
         "sha256": "190498720D04554FB875F3752895D9FDFC3EE20A11ABBBF49C8F7D994D84C5FB"
       }
     }
+  },
+  "LEVEL-MPM288DI": {
+    "latest_version": "1.0.0",
+    "micropython": "1.29.0",
+    "board": "RPI_PICO_W",
+    "files": {
+      "main.py": {
+        "url": "https://raw.githubusercontent.com/Stork-Solutions/Aquatics-Monitor/main/sensors/latest/LEVEL-MPM288DI/main.py",
+        "sha256": "4D45AA02B497D16EAE49938840A9095D99CDBE766685C07078741B2EC4C19775"
+      }
+    }
+  },
+  "LEVEL-ME782": {
+    "latest_version": "1.0.0",
+    "micropython": "1.29.0",
+    "board": "RPI_PICO_W",
+    "files": {
+      "main.py": {
+        "url": "https://raw.githubusercontent.com/Stork-Solutions/Aquatics-Monitor/main/sensors/latest/LEVEL-ME782/main.py",
+        "sha256": "33D4DDACAB122810F6462B50E5B4EDFE3B96EE7B59D4FECFF03B389920505CC1"
+      }
+    }
   }
 }
