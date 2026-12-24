@@ -37,7 +37,7 @@ except ImportError:
     import select
 from machine import Pin, PWM, I2C
 
-FW_VERSION = "1.0.0"
+FW_VERSION = "1.0.1"
 MODEL = "LEVEL"
 HEAD = "ME782"
 VARIANT = "ME782-I2C"
@@ -56,6 +56,8 @@ T_MIN_C, T_MAX_C = -40.0, 125.0
 READ_TRIES = 3                       # retries on a bad integrity mirror (as ME782 I2C Reader)
 MBAR_TO_MMWG = 10.19716
 FS_MMWG = FS_MBAR * MBAR_TO_MMWG     # 5098.6 mmWG
+SG_FRESH = 1.0                       # RX516/RX517 density (specific gravity)
+SG_MIN, SG_MAX = 0.990, 1.050        # fresh 1.000, marine about 1.020-1.030
 VERIFY_BAND_MMWG = 12.7              # RX513 band: 0.25 % FS (Cal Suite level pass limit)
 AVG_SAMPLES = 4                      # moving average of the 0.5 s polls (2 s window)
 POLL_MS = 500
@@ -268,7 +270,8 @@ _stop = False
 _cmd_lock = _thread.allocate_lock()
 _i2c_lock = _thread.allocate_lock()
 
-SETTINGS_DEFAULTS = {"id": DEFAULT_ID, "serial": "", "log_interval": 300, "debug": 0}
+SETTINGS_DEFAULTS = {"id": DEFAULT_ID, "serial": "", "log_interval": 300, "debug": 0,
+                     "sg": SG_FRESH}
 
 
 def load_settings():
@@ -279,6 +282,11 @@ def load_settings():
         settings.update(s)
     if str(settings.get("id", "")).upper() not in VALID_IDS or len(str(settings["id"])) != 1:
         settings["id"] = DEFAULT_ID
+    try:
+        sg = float(settings.get("sg", SG_FRESH))
+    except (TypeError, ValueError):
+        sg = SG_FRESH
+    settings["sg"] = sg if SG_MIN <= sg <= SG_MAX else SG_FRESH
     DEBUG = bool(settings.get("debug"))
 
 
@@ -535,10 +543,15 @@ def level_corrected(raw=None, coeffs=None):
     return raw * g + o
 
 
+def level_depth():
+    """Corrected pressure head (mmWG) / density (RX517 SG): water depth in mm."""
+    return level_corrected() / settings.get("sg", SG_FRESH)
+
+
 def level_reported():
-    """RX203: corrected level; in calibration mode the UNCORRECTED level, so the
-    Cal Suite fit (reference = gain*sensor + offset) is made against raw."""
-    return last_mmwg_raw if cal_mode else level_corrected()
+    """RX203: depth (corrected / SG); in calibration mode the UNCORRECTED
+    pressure level, so the Cal Suite fit is made against raw (no SG)."""
+    return last_mmwg_raw if cal_mode else level_depth()
 
 
 def temp_c():
@@ -721,7 +734,7 @@ def log_tick():
         return
     _last_log_ms = now
     status = (1 if sensor_fault else 0) | (2 if cal_mode else 0)
-    lvl = None if last_mmwg_raw is None else level_corrected()
+    lvl = None if last_mmwg_raw is None else level_depth()
     try:
         log_append(now_epoch(), time_flag, status, lvl, temp_c())
     except Exception as e:
@@ -778,7 +791,7 @@ def cal_build():
             "chip_id": chip_id(), "head": HEAD, "i2c_addr": ADDR_TEXT,
             "points": list(cal_points),
             "coefficients": {"lcal_gain": round(g, 6), "lcal_offset_mmwg": round(o, 4)},
-            "pass": passed, "units": "mmWG",
+            "pass": passed, "units": "mmWG", "sg": settings["sg"],
             "limits": {"verify_mmwg": VERIFY_BAND_MMWG, "full_scale_mmwg": round(FS_MMWG, 1)}}
 
 
@@ -1026,9 +1039,9 @@ def status_kv():
 def params_kv():
     g, o = lcal_effective()
     return ("LCAL={};GAIN={:.6f};OFFSET={:.4f};PENDING={};LOGINT={};ADDR={};"
-            "FS_MMWG={:.1f};DEBUG={}").format(
+            "FS_MMWG={:.1f};DEBUG={};SG={:.3f}").format(
         lcal_text((g, o)), g, o, 1 if cal_pending is not None else 0,
-        settings["log_interval"], ADDR_TEXT, FS_MMWG, settings["debug"])
+        settings["log_interval"], ADDR_TEXT, FS_MMWG, settings["debug"], settings["sg"])
 
 
 def _need_reading():
@@ -1094,7 +1107,7 @@ def handle_command(line, src="tcp"):
     code = code.upper()
     args = arg.split(":") if arg else []
     locked = lock["locked"]
-    unlocked_only = ("RX802", "RX809", "RX503", "RX505", "RX506", "RX510", "RX807")
+    unlocked_only = ("RX802", "RX809", "RX503", "RX505", "RX506", "RX510", "RX517", "RX807")
     if locked and code in unlocked_only:
         return "ERR:LOCKED"
 
@@ -1203,12 +1216,12 @@ def handle_command(line, src="tcp"):
             time.ticks_diff(time.ticks_ms(), last_sample_ms) // 1000
         g, o = lcal_active()
         return ("TYPE={};HEAD={};LEVEL={};RAW={};T={};AGE={};FAULT={};GAIN={:.6f};"
-                "OFFSET={:.4f};UP={};MEM={};LOG={}/{};TIME={};NOW={};CALSRC={};OTA={};"
-                "WIFI={}").format(
-            MODEL, HEAD, "" if last_mmwg_raw is None else fmt(level_corrected()),
+                "OFFSET={:.4f};SG={:.3f};UP={};MEM={};LOG={}/{};TIME={};NOW={};CALSRC={};"
+                "OTA={};WIFI={}").format(
+            MODEL, HEAD, "" if last_mmwg_raw is None else fmt(level_depth()),
             "" if last_mmwg_raw is None else fmt(last_mmwg_raw, 2),
             "" if last_temp is None else fmt(temp_c()), age, int(sensor_fault), g, o,
-            time.ticks_diff(time.ticks_ms(), boot_ms) // 1000, free,
+            settings["sg"], time.ticks_diff(time.ticks_ms(), boot_ms) // 1000, free,
             log_count, log_cap, time_flag, iso(), cal_source or "NONE",
             "PENDING" if ota_state.get("pending") else
             ("ROLLED_BACK" if ota_state.get("rolled_back") else "OK"), led_mode)
@@ -1260,8 +1273,23 @@ def handle_command(line, src="tcp"):
         cal_data, cal_source = d, src_file
         cal_pending = None
         return "RESTORED=" + str(d.get("date", ""))
-    if code in ("RX507", "RX508", "RX511", "RX514", "RX515", "RX516"):
+    if code in ("RX507", "RX508", "RX511", "RX514", "RX515"):
         return "ERR:NA"
+    if code == "RX516":                 # read density (SG), bare value
+        return "{:.3f}".format(settings["sg"])
+    if code == "RX517":                 # set density RX517:<sg>
+        if not (setup_mode or cal_mode):
+            return "ERR:NOT_SETUP"
+        try:
+            sg = float(arg.strip())
+        except ValueError:
+            return "ERR:BAD_VAL"
+        if not SG_MIN <= sg <= SG_MAX:
+            return "ERR:BAD_VAL"
+        settings["sg"] = round(sg, 3)
+        if not save_settings():
+            return "ERR:FS"
+        return "OK"
     if code == "RX509":
         kv = params_kv()
         if not args:
@@ -1541,7 +1569,7 @@ def page_html(configured):
             "<form method='POST' action='/factory_reset' onsubmit=\"return confirm('Reset Wi-Fi?');\">"
             "<button>Reset to Captive Mode</button></form></body></html>").format(
         sid, HEAD, FW_VERSION, ip,
-        "--" if last_mmwg_raw is None else fmt(level_corrected()),
+        "--" if last_mmwg_raw is None else fmt(level_depth()),
         "--" if last_temp is None else fmt(temp_c()))
 
 
@@ -1692,7 +1720,7 @@ def console_tick():
         cprint("waiting for first ME782 sample |", _ip_text())
     else:
         cprint("Level {:.1f} mmWG | {:.1f} C | {} | clients {}".format(
-            level_corrected(), last_temp, _ip_text(), tcp_clients))
+            level_depth(), last_temp, _ip_text(), tcp_clients))
 
 
 def housekeeping():

@@ -153,7 +153,7 @@ def steps():
     fa, fc = g.aquarium_frame_1, g.ro_tank_frame
     check("A connected over TCP", g.sensors["A"]["is_running"])
     check("C connected over TCP", g.sensors["C"]["is_running"])
-    check("A firmware shown as 1.0.0", str(g.sensor_firmware.get("A")).endswith("1.0.0"),
+    check("A firmware shown as 1.0.1", str(g.sensor_firmware.get("A")).endswith("1.0.1"),
           g.sensor_firmware.get("A"))
     check("A level label 'Level: 983.0 mmWG'", lbl(fa, "water_gauge_label") == "Level: 983.0 mmWG",
           lbl(fa, "water_gauge_label"))

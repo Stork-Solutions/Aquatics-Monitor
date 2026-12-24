@@ -98,13 +98,13 @@
     }
   },
   "LEVEL-ME782": {
-    "latest_version": "1.0.0",
+    "latest_version": "1.0.1",
     "micropython": "1.29.0",
     "board": "RPI_PICO_W",
     "files": {
       "main.py": {
         "url": "https://raw.githubusercontent.com/Stork-Solutions/Aquatics-Monitor/main/sensors/latest/LEVEL-ME782/main.py",
-        "sha256": "33D4DDACAB122810F6462B50E5B4EDFE3B96EE7B59D4FECFF03B389920505CC1"
+        "sha256": "B31140F3B317A0F13897DE24C5AF64C16E6FB7D5705D817594A9BF998ABEC57A"
       }
     }
   }
