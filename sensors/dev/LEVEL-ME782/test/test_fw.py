@@ -1,4 +1,4 @@
-"""Host-side test harness for the R3 Level & Temp (ME782) firmware 1.0.0.
+"""Host-side test harness for the R3 Level & Temp (ME782) firmware 1.0.1.
 
 Runs the REAL main.py logic with faked MicroPython modules, replays the Cal
 Suite V1.2.8 Setup / Level-tab command sequences and checks the replies with
@@ -100,8 +100,8 @@ KEY = cs.derive_unit_key(cs.cal_master_key(), fakes.CHIP_BYTES.hex())
 S.set_mmwg(500.0)
 S.temp = 18.5
 fw = load_fw()
-check("FW_VERSION 1.0.0 / MODEL LEVEL / pack key LEVEL-ME782",
-      fw.FW_VERSION == "1.0.0" and fw.MODEL == "LEVEL" and fw.OTA_PACK_KEY == "LEVEL-ME782")
+check("FW_VERSION 1.0.1 / MODEL LEVEL / pack key LEVEL-ME782",
+      fw.FW_VERSION == "1.0.1" and fw.MODEL == "LEVEL" and fw.OTA_PACK_KEY == "LEVEL-ME782")
 boot(fw)
 rx = lambda c: fw.run_command(c, "tcp")  # noqa: E731
 replies = []
@@ -118,8 +118,8 @@ check("ME782 found, no fault", not fw.sensor_fault and fw.sample_count >= 4)
 check("status bit 15 masked (pressure not 32768+)", fw.last_p_counts < 32768 and fw.last_t_counts < 32768)
 check("RX800 -> A (default ID, as R2 ME782)", rxl("RX800") == "A")
 ok, ver, _ = cs.parse_rx_reply(rxl("RX811"))
-check("RX811 version_tuple == (1,0,0)", ok and cs.version_tuple(ver) == (1, 0, 0))
-check("RX245 legacy ID+FW for SAM-Max", rxl("RX245") == "A1.0.0")
+check("RX811 version_tuple == (1,0,1)", ok and cs.version_tuple(ver) == (1, 0, 1))
+check("RX245 legacy ID+FW for SAM-Max", rxl("RX245") == "A1.0.1")
 r203 = rxl("RX203")
 check("RX203 level 500 mmWG (no cal = identity) " + r203, near(r203, 500.0))
 check("RX201 temperature 18.5", rxl("RX201") == "18.5")
@@ -137,7 +137,7 @@ k502 = cs.parse_kv(val(rxl("RX502")))
 check("RX502 raw counts + mbar " + str(k502), abs(float(k502["MBAR"]) - 500 / 10.19716) < 0.02
       and 1638 < int(k502["P_COUNTS"]) < 32768)
 check("RX512 comms check", cs.parse_kv(val(rxl("RX512"))).get("COMMS") == "OK")
-for c in ("RX204", "RX205", "RX209", "RX210", "RX215", "RX507:L", "RX508:L", "RX511:1", "RX514:1"):
+for c in ("RX204", "RX205", "RX209", "RX210", "RX215", "RX507:L", "RX508:L", "RX511:1", "RX514:1", "RX515:1:1"):
     check(c + " -> ERR:NA", rxl(c) == "ERR:NA")
 check("unknown command", rxl("RX999") == "ERR:UNKNOWN")
 check("RX500 with no cal -> ERR:NOCAL", rxl("RX500") == "ERR:NOCAL")
@@ -193,7 +193,7 @@ match, issues = cs.compare_caljson(recorded, data)
 check("RX500 cal.json matches Cal Suite record (compare_caljson) " + str(issues), ok and match)
 cal = json.loads(data)
 check("cal.json holds fw/date/chip/head/coefficients/pass",
-      cal["fw"] == "1.0.0" and cal["date"].startswith("2026-12-23") and cal["head"] == "ME782"
+      cal["fw"] == "1.0.1" and cal["date"].startswith("2026-12-23") and cal["head"] == "ME782"
       and cal["chip_id"] == "E66141040F2B5A28" and cal["coefficients"]["lcal_offset_mmwg"] == 17.0
       and cal["pass"] is True)
 check("RX501 CAL=1 RESULT=PASS", cs.parse_kv(val(rxl("RX501"))).get("RESULT") == "PASS")
@@ -256,6 +256,38 @@ boot(fw)
 check("boot falls back to cal.bak.json", fw.cal_source == "cal.bak.json" and near(rx("RX203"), 1000.0))
 r = rx("RX506")
 check("RX506 restores (from backup when cal.json corrupt)", r.startswith("RESTORED="))
+
+# ============================================================ 4a. density RX516 read / RX517 set (SG)
+check("RX516 default SG 1.000 (fresh)", rx("RX516") == "1.000")
+check("RX517 needs setup/cal mode", rx("RX517:1.025") == "ERR:NOT_SETUP")
+rx("RX810:1")
+for bad in ("RX517:abc", "RX517:", "RX517:0.5", "RX517:1.2"):
+    check(bad + " -> ERR:BAD_VAL", rx(bad) == "ERR:BAD_VAL")
+check("RX517:1.025 -> OK", rx("RX517:1.025") == "OK")
+check("RX516 bare 1.025", rx("RX516") == "1.025")
+check("RX203 = corrected / SG (1000 / 1.025 = 975.6)", near(rx("RX203"), 1000.0 / 1.025))
+check("RX502 MMWG stays pressure (1000)", abs(float(cs.parse_kv(val(rx("RX502")))["MMWG"]) - 1000.0) < 0.2)
+check("RX513 verify stays pressure", cs.parse_kv(val(rx("RX513:LEVEL:1000"))).get("RESULT") == "PASS")
+check("RX509:SG and RX812 SG", val(rx("RX509:SG")) == "1.025"
+      and cs.parse_kv(val(rx("RX812"))).get("SG") == "1.025")
+rx("RX503")
+check("RX203 raw in cal mode, no SG (983)", near(rx("RX203"), 983.0))
+rx("RX510:LCAL:1.000000,17.0000")
+rx("RX505")
+rx("RX504")
+check("cal.json records sg 1.025", json.load(open("cal.json")).get("sg") == 1.025)
+check("SG saved in settings.json", json.load(open("settings.json")).get("sg") == 1.025)
+fw = load_fw(fresh=False)
+rx = lambda c: fw.run_command(c, "tcp")  # noqa: E731
+boot(fw)
+check("SG persists across reboot", rx("RX516") == "1.025")
+rx("RX804:" + KEY)
+check("RX517 refused when locked", rx("RX517:1.000") == "ERR:LOCKED")
+check("RX516 allowed when locked", rx("RX516") == "1.025")
+rx("RX805:" + KEY)
+rx("RX810:1")
+check("RX517:1.000 back to fresh", rx("RX517:1.000") == "OK" and near(rx("RX203"), 1000.0))
+rx("RX810:0")
 
 # ============================================================ 4b. ME782 integrity mirror
 S.bad_mirror = 2
@@ -330,15 +362,15 @@ fl = [{"name": "main.py", "url": "https://raw.githubusercontent.com/Stork-Soluti
        "sha256": good}]
 m2 = {"schema": 2, "packs": {
     "LEVELTEMP-C-ME782": {"version": "2.0.0", "files": fl},
-    "LEVEL-ME782": {"version": "1.0.1", "files": fl},
+    "LEVEL-ME782": {"version": "1.0.2", "files": fl},
     "CO2": {"version": "1.0.2", "files": fl}}}
-check("schema-2 LEVEL-ME782 pack selected, R2 pack ignored", fw.select_level_pack(m2)[0] == "1.0.1")
+check("schema-2 LEVEL-ME782 pack selected, R2 pack ignored", fw.select_level_pack(m2)[0] == "1.0.2")
 r2only = {"schema": 2, "packs": {"LEVELTEMP-C-ME782": {"version": "2.0.0", "files": fl}}}
 check("R2-only manifest -> no pack", fw.select_level_pack(r2only) is None)
-old = {"LEVEL-ME782": {"latest_version": "1.0.1", "files": {"main.py": {
+old = {"LEVEL-ME782": {"latest_version": "1.0.2", "files": {"main.py": {
     "url": "https://raw.githubusercontent.com/YOUR-USERNAME/x/main.py", "sha256": good}}}}
 v, files = fw.select_level_pack(old)
-check("old-style manifest fallback + URL repair", v == "1.0.1" and "Stork-Solutions" in files[0]["url"])
+check("old-style manifest fallback + URL repair", v == "1.0.2" and "Stork-Solutions" in files[0]["url"])
 blank = json.loads(json.dumps(m2))
 blank["packs"]["LEVEL-ME782"]["files"][0]["sha256"] = ""
 check("blank SHA-256 refused", fw.ota_apply(blank, reboot=False) == "ERR:NO_SHA256")
@@ -361,7 +393,7 @@ served = [b"tampered"]
 check("SHA-256 mismatch refused, main.py untouched",
       fw.ota_apply(m2, reboot=False) == "ERR:SHA256" and open("main.py").read() == "print('old fw')\n")
 served = [body]
-check("OTA apply OK", fw.ota_apply(m2, reboot=False) == "1.0.1")
+check("OTA apply OK", fw.ota_apply(m2, reboot=False) == "1.0.2")
 check("new main.py in place, old in backup/", open("main.py", "rb").read() == body and
       open("backup/main.py").read() == "print('old fw')\n")
 check("ota.json pending", json.load(open("ota.json"))["pending"] is True)
@@ -404,7 +436,7 @@ FakeSys.stdin = FakeStdin("RX800\r\nRX811\n\nRX203\n")
 fw.serial_poll()
 lines = out.getvalue().split("\n")
 check("serial: one reply line per command " + repr(lines[:3]),
-      lines[:2] == ["A", "1.0.0"] and near(lines[2], 1000.0) and lines[3] == "")
+      lines[:2] == ["A", "1.0.1"] and near(lines[2], 1000.0) and lines[3] == "")
 FakeSys.stdin = FakeStdin("\r\x03\x03")
 try:
     fw.serial_poll()
